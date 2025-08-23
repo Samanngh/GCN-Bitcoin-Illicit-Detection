@@ -1,0 +1,14 @@
+# data
+data/**
+Bitcoin dataset/**
+outputs/**
+*.pt
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
