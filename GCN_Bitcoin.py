@@ -1,4 +1,4 @@
-import os, time
+import os
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
@@ -6,7 +6,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from collections import Counter
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import precision_recall_fscore_support, precision_recall_curve
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 # ---------------------------
 # 0) Utils: graph + model
@@ -60,11 +63,14 @@ def slice_to_tensors(X, y, mask, A, device):
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 
-features = pd.read_csv(os.path.join(DATA_DIR, "elliptic_txs_features.csv"))
+features = pd.read_csv(os.path.join(DATA_DIR, "elliptic_txs_features.csv"), header=None, dtype={0: str})
+if features.iloc[0, 0].strip().lower() == "txid":
+    features = features.iloc[1:].copy()
 edges    = pd.read_csv(os.path.join(DATA_DIR, "elliptic_txs_edgelist.csv"), header=None, skiprows=[0])
 classes  = pd.read_csv(os.path.join(DATA_DIR, "elliptic_txs_classes.csv"), header=None, skiprows=[0])
 
 features.columns = ["txId", "timeStep"] + [f"f{i}" for i in range(1, features.shape[1] - 1)]
+features["timeStep"] = pd.to_numeric(features["timeStep"], errors="raise")
 edges.columns    = ["src", "dst"]
 classes.columns  = ["txId", "label"]
 
@@ -176,6 +182,7 @@ print(f"class weights: licit={w0:.2f}, illicit={w1:.2f}")
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 in_dim = train_slices_tr[0][1].shape[1]
+torch.manual_seed(42)
 model = GCN(in_dim, hid=64, out_dim=2, dropout=0.5).to(device)
 opt = torch.optim.Adam(model.parameters(), lr=1e-2, weight_decay=5e-4)
 crit = nn.CrossEntropyLoss(weight=torch.tensor([w0, w1], dtype=torch.float32, device=device))
@@ -201,13 +208,15 @@ def illicit_f1_on_slices(slices, threshold=0.5):
             f1s.append(float(f1_arr[1]))
     return sum(f1s)/len(f1s) if f1s else 0.0
 
-best_f1, bad, patience = 0.0, 0, 10
+best_f1, bad, patience = -float("inf"), 0, 10
 best_state = None
 
 for epoch in range(50):
     model.train()
     total = 0.0
     for _, X, y, mask, A, _ in train_slices_tr:
+        if not mask.any():
+            continue
         X_t, y_t, m_t, A_t = slice_to_tensors(X, y, mask, A, device)
         logits = model(X_t, A_t)
         loss = crit(logits[m_t], y_t[m_t])
@@ -232,42 +241,61 @@ if best_state is not None:
 # 5) Tune threshold on val, then test
 # ---------------------------
 
-y_all, p_all = [], []
-model.eval()
-with torch.no_grad():
-    for _, X, y, mask, A, _ in train_slices_val:
-        X_t, y_t, m_t, A_t = slice_to_tensors(X, y, mask, A, device)
-        probs = torch.softmax(model(X_t, A_t), dim=1)[:,1]
-        y_all.append(y_t[m_t].cpu().numpy())
-        p_all.append(probs[m_t].cpu().numpy())
-y_all = np.concatenate(y_all); p_all = np.concatenate(p_all)
+def best_f1_threshold(scored_slices):
+    labels = np.concatenate([y for y, _ in scored_slices])
+    scores = np.concatenate([p for _, p in scored_slices])
+    if np.unique(labels).size < 2:
+        return 0.5
+    precision, recall, thresholds = precision_recall_curve(labels, scores, pos_label=1)
+    # The trailing precision/recall point has no corresponding threshold.
+    p, r = precision[:-1], recall[:-1]
+    f1 = np.divide(2 * p * r, p + r, out=np.zeros_like(p), where=(p + r) > 0)
+    return float(thresholds[f1.argmax()])
 
-prec, rec, thr = precision_recall_curve(y_all, p_all, pos_label=1)
-f1 = np.where((prec+rec)>0, 2*prec*rec/(prec+rec), 0)
-best_idx = int(f1.argmax())
-best_thr = thr[max(best_idx-1, 0)] if best_idx < len(thr) else 0.5
-print(f"Chosen threshold for illicit F1: {best_thr:.3f}")
 
-def test_metrics_with_threshold(test_slices, threshold):
-    accs, ps, rs, f1s = [], [], [], []
+@torch.no_grad()
+def score_gcn(slices):
     model.eval()
-    with torch.no_grad():
-        for _, X, y, mask, A, _ in test_slices:
-            X_t, y_t, m_t, A_t = slice_to_tensors(X, y, mask, A, device)
-            logits = model(X_t, A_t)
-            probs = torch.softmax(logits, dim=1)[:,1]
-            preds = (probs >= threshold).long()
-            if m_t.sum() == 0: 
-                continue
-            acc = (preds[m_t] == y_t[m_t]).float().mean().item()
-            p, r, f, _ = precision_recall_fscore_support(
-                y_t[m_t].cpu(), preds[m_t].cpu(), labels=[0,1], average=None, zero_division=0
-            )
-            accs.append(acc); ps.append(p[1]); rs.append(r[1]); f1s.append(f[1])
-    return np.mean(accs), np.mean(ps), np.mean(rs), np.mean(f1s)
+    scores = []
+    for _, X, y, mask, A, _ in slices:
+        if mask.any():
+            X_t, _, m_t, A_t = slice_to_tensors(X, y, mask, A, device)
+            p = torch.softmax(model(X_t, A_t), dim=1)[:, 1]
+            scores.append((y[mask], p[m_t].cpu().numpy()))
+    return scores
 
-acc, p1, r1, f1_1 = test_metrics_with_threshold(test_slices, best_thr)
-print(f"\nTest @thr={best_thr:.3f} | Acc={acc:.3f}  Illicit: P={p1:.3f} R={r1:.3f} F1={f1_1:.3f}")
+
+def score_features(model, slices):
+    return [(y[mask], model.predict_proba(X[mask])[:, 1])
+            for _, X, y, mask, _, _ in slices if mask.any()]
+
+
+def evaluate(name, validation_scores, test_scores):
+    threshold = best_f1_threshold(validation_scores)
+    records = []
+    for labels, scores in test_scores:
+        predictions = scores >= threshold
+        p, r, f, _ = precision_recall_fscore_support(
+            labels, predictions, labels=[0, 1], average=None, zero_division=0,
+        )
+        records.append((np.mean(labels == predictions), p[1], r[1], f[1]))
+    accuracy, precision, recall, f1 = np.mean(records, axis=0)
+    return {"model": name, "threshold": threshold, "accuracy": accuracy,
+            "illicit_precision": precision, "illicit_recall": recall, "illicit_f1": f1}
+
+
+# This baseline uses the same labelled examples and chronological splits as the GCN.
+labeled_train = [(X[mask], y[mask]) for _, X, y, mask, _, _ in train_slices_tr if mask.any()]
+baseline = make_pipeline(
+    StandardScaler(), LogisticRegression(class_weight="balanced", max_iter=1000, random_state=42),
+)
+baseline.fit(np.concatenate([X for X, _ in labeled_train]), np.concatenate([y for _, y in labeled_train]))
+metrics = pd.DataFrame([
+    evaluate("GCN", score_gcn(train_slices_val), score_gcn(test_slices)),
+    evaluate("Logistic regression", score_features(baseline, train_slices_val), score_features(baseline, test_slices)),
+])
+print("\nHeld-out test metrics (mean across timesteps):")
+print(metrics.to_string(index=False, float_format=lambda value: f"{value:.3f}"))
 
 # ---------------------------
 # 6) Save outputs
@@ -275,6 +303,7 @@ print(f"\nTest @thr={best_thr:.3f} | Acc={acc:.3f}  Illicit: P={p1:.3f} R={r1:.3
 
 out_dir = os.path.join(BASE_DIR, "outputs")
 os.makedirs(out_dir, exist_ok=True)
+metrics.to_csv(os.path.join(out_dir, "test_metrics.csv"), index=False)
 torch.save(model.state_dict(), os.path.join(out_dir, "GCN_elliptic.pt"))
 print("Saved weights to outputs/GCN_elliptic.pt")
 
