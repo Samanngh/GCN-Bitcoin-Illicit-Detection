@@ -1,4 +1,4 @@
-# Graph Learning for Illicit Bitcoin Transaction Detection
+# Bitcoin Transaction Classification with Graph Learning
 
 Do transaction edges improve classification of illicit Bitcoin transactions? This project compares a graph convolutional network (GCN) with a matched neural network that sees the same input features and uses no edges. Class-weighted logistic regression provides a second feature-only baseline.
 
